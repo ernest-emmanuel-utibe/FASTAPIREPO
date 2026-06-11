@@ -1,0 +1,171 @@
+name: FastAPI ML Enterprise CI-CD
+
+on:
+  push:
+    branches:
+      - master
+      - 
+  pull_request:
+    branches:
+      - master
+      - 
+
+env:
+  ECR_REPOSITORY: fastapi-app
+  IMAGE_TAG: ${{ github.sha }}
+
+jobs:
+
+  lint:
+    name: Code Quality
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: "pip" }
+      - run: pip install ruff black isort
+      - run: ruff check . && black --check . && isort --check .
+
+  unit-tests:
+    name: Unit & API Tests
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: "pip" }
+      - run: |
+          pip install -r requirements.txt pytest httpx pytest-cov
+      - run: pytest -v --cov=. --cov-report=xml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage.xml
+
+  # ─── NEW: ML-specific stages ────────────────────────────────
+  data-validation:
+    name: Data & Model Validation
+    runs-on: ubuntu-latest
+    needs: unit-tests
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: "pip" }
+      - run: pip install great-expectations pydantic
+      - name: Validate input schema
+        run: python scripts/validate_schema.py   # checks model input/output shapes
+      - name: Check for data drift
+        run: python scripts/check_drift.py        # compare sample against baseline stats
+
+  model-eval:
+    name: Model Evaluation Gate
+    runs-on: ubuntu-latest
+    needs: data-validation
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: "pip" }
+      - run: pip install -r requirements.txt
+      - name: Run evaluation
+        run: python scripts/evaluate_model.py     # must exit non-zero if metrics regress
+        env:
+          MIN_ACCURACY: "0.90"
+          MAX_LATENCY_MS: "200"
+  # ────────────────────────────────────────────────────────────
+
+  security-scan:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    needs: model-eval
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: "pip" }
+      - run: pip install bandit pip-audit cyclonedx-bom
+      - run: bandit -r . -ll
+      - run: pip-audit
+      - run: cyclonedx-py --output sbom.json    # generate Software Bill of Materials
+      - uses: actions/upload-artifact@v4
+        with: { name: sbom, path: sbom.json }
+
+  docker-build:
+    name: Build & Push Image
+    runs-on: ubuntu-latest
+    needs: security-scan
+    outputs:
+      image_uri: ${{ steps.export-image.outputs.image_uri }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+      - id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - run: |
+          docker build -t $ECR_REPOSITORY:$IMAGE_TAG .
+          docker tag $ECR_REPOSITORY:$IMAGE_TAG \
+            ${{ steps.login-ecr.outputs.registry }}/$ECR_REPOSITORY:$IMAGE_TAG
+          docker push ${{ steps.login-ecr.outputs.registry }}/$ECR_REPOSITORY:$IMAGE_TAG
+      - id: export-image
+        run: echo "image_uri=${{ steps.login-ecr.outputs.registry }}/$ECR_REPOSITORY:$IMAGE_TAG" >> $GITHUB_OUTPUT
+
+  image-security-scan:
+    name: Container Security Scan
+    runs-on: ubuntu-latest
+    needs: docker-build
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
+      - uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ needs.docker-build.outputs.image_uri }}
+          format: table
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+
+  deploy-eks:
+    name: Deploy to EKS
+    runs-on: ubuntu-latest
+    needs: image-security-scan
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+      - uses: azure/setup-kubectl@v4
+      - run: aws eks update-kubeconfig --name ${{ secrets.EKS_CLUSTER_NAME }} --region ${{ secrets.AWS_REGION }}
+      - run: kubectl apply -f k8s/
+      - run: kubectl set image deployment/fastapi-app fastapi-app=${{ needs.docker-build.outputs.image_uri }}
+      - run: kubectl rollout status deployment/fastapi-app --timeout=300s
+      # ─── NEW: ML model rollout annotation ───
+      - name: Annotate deployment with model version
+        run: |
+          kubectl annotate deployment/fastapi-app \
+            ml.model/version="${{ env.IMAGE_TAG }}" --overwrite
+
+  smoke-test:
+    name: Smoke & Inference Test
+    runs-on: ubuntu-latest
+    needs: deploy-eks
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: "pip" }
+      - run: pip install httpx
+      - name: Wait for deployment
+        run: sleep 60
+      - name: Health check
+        run: curl -f "${{ secrets.APPLICATION_URL }}/health"
+      # ─── NEW: ML inference smoke test ───────
+      - name: Inference smoke test
+        run: python scripts/smoke_inference.py   # sends a sample payload, checks response shape
+        env:
+          APP_URL: ${{ secrets.APPLICATION_URL }}
